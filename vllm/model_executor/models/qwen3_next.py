@@ -280,16 +280,40 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         if self.is_sequence_parallel and not already_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
-        replicated_shared_output = (
-            self.shared_expert(hidden_states)
-            if self.replicate_shared_expert and self.shared_expert is not None
-            else None
-        )
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=hidden_states
-        )
-        if replicated_shared_output is not None:
-            final_hidden_states += replicated_shared_output
+        if self.replicate_shared_expert and self.shared_expert is not None:
+            from vllm.v1.attention.backends.pacegc_bridge import (
+                get_vllm_pacegc_bridge,
+                get_vllm_pacegc_mode,
+            )
+
+            if get_vllm_pacegc_mode() != "off" and not torch.compiler.is_compiling():
+                _pgc = get_vllm_pacegc_bridge(hidden_states.device.index)
+                if _pgc.available:
+                    final_hidden_states, replicated_shared_output = _pgc.run_dual_branch(
+                        lambda: self.experts(
+                            hidden_states=hidden_states, router_logits=hidden_states
+                        ),
+                        lambda: self.shared_expert(hidden_states),
+                        m_tokens=hidden_states.shape[0],
+                        is_moe_pair=True,
+                    )
+                    final_hidden_states += replicated_shared_output
+                else:
+                    replicated_shared_output = self.shared_expert(hidden_states)
+                    final_hidden_states = self.experts(
+                        hidden_states=hidden_states, router_logits=hidden_states
+                    )
+                    final_hidden_states += replicated_shared_output
+            else:
+                replicated_shared_output = self.shared_expert(hidden_states)
+                final_hidden_states = self.experts(
+                    hidden_states=hidden_states, router_logits=hidden_states
+                )
+                final_hidden_states += replicated_shared_output
+        else:
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states, router_logits=hidden_states
+            )
 
         if self.is_sequence_parallel and not already_sequence_parallel:
             final_hidden_states = tensor_model_parallel_all_gather(
